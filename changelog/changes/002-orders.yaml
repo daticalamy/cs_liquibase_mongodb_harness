@@ -1,0 +1,27 @@
+databaseChangeLog:
+  - changeSet:
+      id: 002-create-orders
+      author: harness-poc
+      labels: release-1
+      comment: Create the orders collection
+      changes:
+        - createCollection:
+            collectionName: orders
+      rollback:
+        - dropCollection:
+            collectionName: orders
+
+  - changeSet:
+      id: 002-orders-customer-index
+      author: harness-poc
+      labels: release-1
+      comment: Index orders by customer and date
+      changes:
+        - createIndex:
+            collectionName: orders
+            keys: '{ "customerEmail": 1, "orderDate": -1 }'
+            options: '{ "name": "ix_orders_customer_date" }'
+      rollback:
+        - dropIndex:
+            collectionName: orders
+            keys: '{ "customerEmail": 1, "orderDate": -1 }'

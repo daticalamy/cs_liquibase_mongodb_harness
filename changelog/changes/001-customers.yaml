@@ -1,0 +1,45 @@
+databaseChangeLog:
+  - changeSet:
+      id: 001-create-customers
+      author: harness-poc
+      labels: release-1
+      comment: Create the customers collection
+      changes:
+        - createCollection:
+            collectionName: customers
+      rollback:
+        - dropCollection:
+            collectionName: customers
+
+  - changeSet:
+      id: 001-customers-email-index
+      author: harness-poc
+      labels: release-1
+      comment: Unique index on customer email
+      changes:
+        - createIndex:
+            collectionName: customers
+            keys: '{ "email": 1 }'
+            options: '{ "unique": true, "name": "ux_customers_email" }'
+      rollback:
+        - dropIndex:
+            collectionName: customers
+            keys: '{ "email": 1 }'
+
+  - changeSet:
+      id: 001-seed-customers
+      author: harness-poc
+      labels: release-1
+      context: dev
+      comment: Seed demo customers (dev context only)
+      changes:
+        - insertMany:
+            collectionName: customers
+            documents: >
+              [
+                { "email": "ada@example.com",   "name": "Ada Lovelace", "source": "liquibase-seed" },
+                { "email": "grace@example.com", "name": "Grace Hopper", "source": "liquibase-seed" }
+              ]
+      rollback:
+        - runCommand:
+            command: '{ "delete": "customers", "deletes": [ { "q": { "source": "liquibase-seed" }, "limit": 0 } ] }'

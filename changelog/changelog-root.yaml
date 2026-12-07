@@ -1,0 +1,7 @@
+databaseChangeLog:
+  - include:
+      file: changes/001-customers.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/002-orders.yaml
+      relativeToChangelogFile: true

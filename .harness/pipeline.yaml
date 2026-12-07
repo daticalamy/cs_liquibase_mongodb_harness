@@ -1,0 +1,294 @@
+##############################################################################
+# Liquibase Secure + MongoDB POC pipeline for Harness
+#
+#   Build  ->  Approve  ->  Deploy
+#
+# Build : checks + validate the changelog, package it as a .tar.gz and store
+#         it in MongoDB GridFS (the "artifact repository"), plus a metadata
+#         document in <artifactDb>.releases.
+# Deploy: pull the artifact back out of GridFS by version, verify its
+#         SHA-256, run `liquibase flow` against the target database, and
+#         record the deployment on the release document.
+#
+# Both stages run on "Local" (Docker) build infrastructure: the Harness Docker
+# Runner on cs-projects.liquibase.net starts each step as a container on that
+# VM, and the Docker delegate on the same VM relays work from Harness. Only
+# that VM's IP needs access to MongoDB. Replace the REPLACE_ME values below.
+##############################################################################
+pipeline:
+  name: liquibase-mongodb-poc
+  identifier: liquibase_mongodb_poc
+  projectIdentifier: LiquibaseSecureMongoDB
+  orgIdentifier: default            # REPLACE_ME if your project is not in the "default" org
+  tags: {}
+
+  properties:
+    ci:
+      codebase:
+        # GitHub/GitLab/Bitbucket: set connectorRef to your Git connector id.
+        # Harness Code Repository: delete the connectorRef line entirely.
+        connectorRef: REPLACE_ME_git_connector
+        repoName: liquibase-mongodb-poc   # REPLACE_ME with your repo name
+        build:
+          type: branch
+          spec:
+            branch: main
+
+  variables:
+    - name: artifactDb
+      type: String
+      description: MongoDB database that acts as the artifact repository (GridFS + releases collection)
+      value: lb_artifacts
+    - name: artifactVersion
+      type: String
+      description: Version to deploy. "latest" = most recently built artifact.
+      value: <+input>.default(latest)
+    - name: targetEnv
+      type: String
+      description: Logical environment name recorded on the release document
+      value: <+input>.default(poc)
+    - name: liquibaseImage
+      type: String
+      value: liquibase/liquibase-secure:latest   # pin a version once the POC works
+    - name: mongoToolsImage
+      type: String
+      value: mongo:8.0                           # ships mongosh + mongofiles
+
+  stages:
+
+    ##########################################################################
+    # BUILD
+    ##########################################################################
+    - stage:
+        name: Build
+        identifier: Build
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Docker              # Local runner on cs-projects.liquibase.net
+            spec: {}
+          execution:
+            steps:
+
+              - step:
+                  type: Run
+                  name: Liquibase checks and validate
+                  identifier: liquibase_build
+                  spec:
+                    connectorRef: account.harnessImage
+                    image: <+pipeline.variables.liquibaseImage>
+                    shell: Bash
+                    envVariables:
+                      LIQUIBASE_LICENSE_KEY: <+secrets.getValue("liquibase_license_key")>
+                      LIQUIBASE_COMMAND_URL: <+secrets.getValue("mongo_dev_url")>
+                    command: |-
+                      set -euo pipefail
+                      cd /harness
+                      liquibase --version
+                      liquibase flow --flow-file=flows/build-flow.yaml
+
+              - step:
+                  type: Run
+                  name: Package and publish to MongoDB GridFS
+                  identifier: publish_artifact
+                  spec:
+                    connectorRef: account.harnessImage
+                    image: <+pipeline.variables.mongoToolsImage>
+                    shell: Bash
+                    envVariables:
+                      ARTIFACT_STORE_URI: <+secrets.getValue("mongo_artifact_store_uri")>
+                      ARTIFACT_DB: <+pipeline.variables.artifactDb>
+                      ARTIFACT_VERSION: <+pipeline.sequenceId>
+                      GIT_COMMIT: <+codebase.commitSha>
+                      GIT_BRANCH: <+codebase.branch>
+                      EXECUTION_URL: <+pipeline.executionUrl>
+                    command: |-
+                      set -euo pipefail
+                      cd /harness
+                      export FILE_NAME="lb-artifact-${ARTIFACT_VERSION}.tar.gz"
+
+                      # Package only what Liquibase needs at deploy time
+                      tar -czf "/tmp/${FILE_NAME}" changelog flows checks liquibase.properties
+                      export SHA256=$(sha256sum "/tmp/${FILE_NAME}" | cut -d' ' -f1)
+                      echo "Packaged ${FILE_NAME} sha256=${SHA256}"
+                      tar -tzf "/tmp/${FILE_NAME}"
+
+                      # Artifacts are immutable: refuse to overwrite an existing version
+                      EXISTS=$(mongosh "$ARTIFACT_STORE_URI" --quiet --eval \
+                        'print(db.getSiblingDB(process.env.ARTIFACT_DB).releases.countDocuments({version: process.env.ARTIFACT_VERSION}))')
+                      if [ "$EXISTS" != "0" ]; then
+                        echo "Version ${ARTIFACT_VERSION} already exists in ${ARTIFACT_DB}; aborting"; exit 1
+                      fi
+
+                      # Store the file in GridFS (bucket "fs" in ARTIFACT_DB)
+                      mongofiles --uri="$ARTIFACT_STORE_URI" --db="$ARTIFACT_DB" \
+                        put --local="/tmp/${FILE_NAME}" "${FILE_NAME}"
+
+                      # Record release metadata
+                      mongosh "$ARTIFACT_STORE_URI" --quiet --eval '
+                        const d = db.getSiblingDB(process.env.ARTIFACT_DB);
+                        d.releases.createIndex({ version: 1 }, { unique: true });
+                        d.releases.insertOne({
+                          version:      process.env.ARTIFACT_VERSION,
+                          fileName:     process.env.FILE_NAME,
+                          sha256:       process.env.SHA256,
+                          gitCommit:    process.env.GIT_COMMIT,
+                          gitBranch:    process.env.GIT_BRANCH,
+                          buildUrl:     process.env.EXECUTION_URL,
+                          createdAt:    new Date(),
+                          deployments:  []
+                        });
+                        printjson(d.releases.findOne({ version: process.env.ARTIFACT_VERSION }));'
+                    outputVariables:
+                      - name: ARTIFACT_VERSION
+                      - name: SHA256
+
+    ##########################################################################
+    # APPROVE (optional gate; delete this stage if you don't want it)
+    ##########################################################################
+    - stage:
+        name: Approve
+        identifier: Approve
+        type: Approval
+        spec:
+          execution:
+            steps:
+              - step:
+                  type: HarnessApproval
+                  name: Approve database deployment
+                  identifier: approve_deploy
+                  timeout: 1d
+                  spec:
+                    approvalMessage: |-
+                      Approve deployment of Liquibase artifact <+pipeline.stages.Build.spec.execution.steps.publish_artifact.output.outputVariables.ARTIFACT_VERSION>
+                      to <+pipeline.variables.targetEnv>?
+                    includePipelineExecutionHistory: true
+                    isAutoRejectEnabled: false
+                    approvers:
+                      userGroups:
+                        - _project_all_users
+                      minimumCount: 1
+                      disallowPipelineExecutor: false
+                    approverInputs: []
+
+    ##########################################################################
+    # DEPLOY
+    ##########################################################################
+    - stage:
+        name: Deploy
+        identifier: Deploy
+        type: CI
+        spec:
+          cloneCodebase: false        # deploy ONLY from the stored artifact
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Docker              # Local runner on cs-projects.liquibase.net
+            spec: {}
+          execution:
+            steps:
+
+              - step:
+                  type: Run
+                  name: Fetch artifact from MongoDB GridFS
+                  identifier: fetch_artifact
+                  spec:
+                    connectorRef: account.harnessImage
+                    image: <+pipeline.variables.mongoToolsImage>
+                    shell: Bash
+                    envVariables:
+                      ARTIFACT_STORE_URI: <+secrets.getValue("mongo_artifact_store_uri")>
+                      ARTIFACT_DB: <+pipeline.variables.artifactDb>
+                      REQUESTED_VERSION: <+pipeline.variables.artifactVersion>
+                    command: |-
+                      set -euo pipefail
+                      if [ -z "${REQUESTED_VERSION}" ] || [ "${REQUESTED_VERSION}" = "latest" ]; then
+                        ARTIFACT_VERSION=$(mongosh "$ARTIFACT_STORE_URI" --quiet --eval '
+                          const r = db.getSiblingDB(process.env.ARTIFACT_DB).releases
+                                      .find().sort({ createdAt: -1 }).limit(1).toArray();
+                          print(r.length ? r[0].version : "")')
+                      else
+                        ARTIFACT_VERSION="${REQUESTED_VERSION}"
+                      fi
+                      [ -n "$ARTIFACT_VERSION" ] || { echo "No artifacts found in ${ARTIFACT_DB}.releases"; exit 1; }
+                      export ARTIFACT_VERSION
+                      echo "Deploying artifact version ${ARTIFACT_VERSION}"
+
+                      META=$(mongosh "$ARTIFACT_STORE_URI" --quiet --eval '
+                        const r = db.getSiblingDB(process.env.ARTIFACT_DB).releases
+                                    .findOne({ version: process.env.ARTIFACT_VERSION });
+                        print(r ? r.fileName + " " + r.sha256 : "")')
+                      [ -n "$META" ] || { echo "Version ${ARTIFACT_VERSION} not found"; exit 1; }
+                      FILE_NAME=$(echo "$META" | cut -d' ' -f1)
+                      EXPECTED_SHA=$(echo "$META" | cut -d' ' -f2)
+
+                      mongofiles --uri="$ARTIFACT_STORE_URI" --db="$ARTIFACT_DB" \
+                        get "${FILE_NAME}" --local="/tmp/${FILE_NAME}"
+
+                      ACTUAL_SHA=$(sha256sum "/tmp/${FILE_NAME}" | cut -d' ' -f1)
+                      if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+                        echo "Checksum mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"; exit 1
+                      fi
+                      echo "Checksum OK"
+
+                      rm -rf /harness/release && mkdir -p /harness/release
+                      tar -xzf "/tmp/${FILE_NAME}" -C /harness/release
+                      find /harness/release -type f
+                    outputVariables:
+                      - name: ARTIFACT_VERSION
+
+              - step:
+                  type: Run
+                  name: Liquibase deploy
+                  identifier: liquibase_deploy
+                  spec:
+                    connectorRef: account.harnessImage
+                    image: <+pipeline.variables.liquibaseImage>
+                    shell: Bash
+                    envVariables:
+                      LIQUIBASE_LICENSE_KEY: <+secrets.getValue("liquibase_license_key")>
+                      LIQUIBASE_COMMAND_URL: <+secrets.getValue("mongo_target_url")>
+                      LIQUIBASE_COMMAND_CONTEXT_FILTER: dev   # remove/change per environment
+                      LIQUIBASE_LOG_FORMAT: JSON              # Secure structured logging
+                    command: |-
+                      set -euo pipefail
+                      cd /harness/release        # same relative layout as the repo
+                      liquibase flow --flow-file=flows/deploy-flow.yaml
+
+              - step:
+                  type: Run
+                  name: Record deployment
+                  identifier: record_deployment
+                  when:
+                    stageStatus: All          # record failures too
+                  spec:
+                    connectorRef: account.harnessImage
+                    image: <+pipeline.variables.mongoToolsImage>
+                    shell: Bash
+                    envVariables:
+                      ARTIFACT_STORE_URI: <+secrets.getValue("mongo_artifact_store_uri")>
+                      ARTIFACT_DB: <+pipeline.variables.artifactDb>
+                      ARTIFACT_VERSION: <+pipeline.stages.Deploy.spec.execution.steps.fetch_artifact.output.outputVariables.ARTIFACT_VERSION>
+                      TARGET_ENV: <+pipeline.variables.targetEnv>
+                      DEPLOY_STATUS: <+pipeline.stages.Deploy.spec.execution.steps.liquibase_deploy.status>
+                      EXECUTION_URL: <+pipeline.executionUrl>
+                      TRIGGERED_BY: <+pipeline.triggeredBy.email>
+                    command: |-
+                      set -euo pipefail
+                      [ -n "${ARTIFACT_VERSION}" ] || { echo "No artifact was fetched; nothing to record"; exit 0; }
+                      mongosh "$ARTIFACT_STORE_URI" --quiet --eval '
+                        db.getSiblingDB(process.env.ARTIFACT_DB).releases.updateOne(
+                          { version: process.env.ARTIFACT_VERSION },
+                          { $push: { deployments: {
+                              environment: process.env.TARGET_ENV,
+                              status:      process.env.DEPLOY_STATUS,
+                              at:          new Date(),
+                              by:          process.env.TRIGGERED_BY,
+                              executionUrl: process.env.EXECUTION_URL } } });
+                        printjson(db.getSiblingDB(process.env.ARTIFACT_DB).releases
+                                    .findOne({ version: process.env.ARTIFACT_VERSION }));'
