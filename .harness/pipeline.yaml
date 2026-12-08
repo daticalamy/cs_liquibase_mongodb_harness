@@ -27,8 +27,8 @@ pipeline:
       codebase:
         # GitHub/GitLab/Bitbucket: set connectorRef to your Git connector id.
         # Harness Code Repository: delete the connectorRef line entirely.
-        connectorRef: REPLACE_ME_git_connector
-        repoName: liquibase-mongodb-poc   # REPLACE_ME with your repo name
+        connectorRef: cs_liquibase_mongodb_harness
+        repoName: cs_liquibase_mongodb_harness
         build:
           type: branch
           spec:
